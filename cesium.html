@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Cesium Globe – No NPM</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@latest/Build/Cesium/Widgets/widgets.css">
+<style>
+  html, body, #cesiumContainer { width:100%; height:100%; margin:0; padding:0; background:#000; }
+  .hud {
+    position: absolute; left: 12px; top: 12px; display:flex; gap:8px; z-index: 10; font-family: system-ui, Inter, Roboto, sans-serif;
+  }
+  .btn, .sel { background:#0b2233; border:1px solid #1d3b52; color:#fff; padding:6px 10px; border-radius:10px; }
+  .sel { padding:6px 8px; }
+</style>
+</head>
+<body>
+<div id="cesiumContainer"></div>
+
+<div class="hud">
+  <button id="playBtn" class="btn">Pause</button>
+  <label style="color:#cfe8ff; display:flex; align-items:center; gap:6px;">
+    Speed
+    <select id="speedSel" class="sel">
+      <option value="600">Very Slow</option>
+      <option value="240">Slow</option>
+      <option value="60" selected>Normal</option>
+      <option value="15">Fast</option>
+      <option value="5">Very Fast</option>
+    </select>
+  </label>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/cesium@latest/Build/Cesium/Cesium.js"></script>
+<script>
+(async function () {
+  // ---- Config ----
+  const START_ISO = "2024-01-01T00:00:00Z";  // zero-point
+  const ONE_DAY_S = 24 * 60 * 60;
+  const DATA_URL  = "data.geojson";         // your external file (same folder)
+
+  // ---- Boot Cesium (no ion token: use OSM raster tiles) ----
+  // If you *do* have a token later: Cesium.Ion.defaultAccessToken = '...';
+  const viewer = new Cesium.Viewer("cesiumContainer", {
+    imageryProvider: new Cesium.UrlTemplateImageryProvider({
+      url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      credit: "© OpenStreetMap contributors"
+    }),
+    baseLayerPicker: true,
+    timeline: true,
+    animation: true,
+    sceneModePicker: true,
+    geocoder: true,
+    homeButton: true,
+    navigationHelpButton: true,
+    fullscreenButton: true
+  });
+
+  // Optional: darken sky for contrast
+viewer.scene.skyAtmosphere.show = false;
+
+// Turn off the ground atmosphere (which includes fog)
+viewer.scene.globe.showGroundAtmosphere = false;
+viewer.scene.sun = undefined; // Or viewer.scene.sun.destroy();
+viewer.scene.moon = undefined; // Or viewer.scene.moon.destroy();
+
+// Turn on solar lighting & atmosphere to reveal the day–night terminator
+viewer.scene.globe.enableLighting = true;              // shade globe by the sun
+viewer.scene.light = new Cesium.SunLight();            // use the Sun as the directional light
+viewer.scene.skyAtmosphere.show = true;                // visible atmosphere
+viewer.scene.globe.dynamicAtmosphereLighting = true;   // atmosphere reacts to sun
+viewer.scene.globe.dynamicAtmosphereLightingFromSun = true;
+
+// Optional polish
+viewer.shadows = true;                                 // cast/receive shadows where supported
+
+// GRID BASE
+// viewer.imageryLayers.removeAll();
+// viewer.imageryLayers.addImageryProvider(
+//   new Cesium.GridImageryProvider({
+//     cells: 36,
+//     lineWidth: 1.0,
+//     color: Cesium.Color.fromBytes(180, 200, 255, 180),
+//     glowColor: Cesium.Color.fromBytes(30, 90, 255, 120),
+//     glowWidth: 2.0,
+//     backgroundColor: Cesium.Color.BLACK
+//   })
+// );
+
+// TRANSLUCENT GLOBE (see far side)
+const globe = viewer.scene.globe;
+globe.translucency.enabled = true;
+globe.translucency.frontFaceAlpha = 0.4;
+globe.translucency.backFaceAlpha  = 0.25;
+
+// Optional polish
+viewer.scene.skyBox = undefined;
+viewer.scene.skyAtmosphere.hueShift = 0.25;
+viewer.scene.skyAtmosphere.saturationShift = -0.15;
+viewer.scene.skyAtmosphere.brightnessShift = -0.1;
+
+// Optional: avoid terrain occluding entities
+viewer.scene.globe.depthTestAgainstTerrain = false;
+  // ---- Load GeoJSON (external or fallback) ----
+  async function loadJsonMaybe(url) {
+    try {
+      const r = await fetch(url, {cache: "no-cache"});
+      if (!r.ok) throw new Error("HTTP "+r.status);
+      return await r.json();
+    } catch (e) {
+      console.warn("Falling back to inline GeoJSON:", e.message || e);
+      return INLINE_GEOJSON;
+    }
+  }
+  const geojson = await loadJsonMaybe(DATA_URL);
+
+  // Compute time bounds from properties.start / end (if provided)
+  let minEpoch = Number.POSITIVE_INFINITY, maxEpoch = 0;
+  for (const f of geojson.features) {
+    const p = f.properties || {};
+    const s = Date.parse(p.start || START_ISO);
+    const e = isFinite(Date.parse(p.end)) ? Date.parse(p.end) : s + 30 * 24 * 3600 * 1000; // +30 days fallback
+    minEpoch = Math.min(minEpoch, s);
+    maxEpoch = Math.max(maxEpoch, e);
+  }
+  if (!isFinite(maxEpoch)) maxEpoch = minEpoch + 30 * 24 * 3600 * 1000;
+
+  const startJD = Cesium.JulianDate.fromDate(new Date(minEpoch));
+  const stopJD  = Cesium.JulianDate.fromDate(new Date(maxEpoch));
+
+  // Set clock/timeline
+  const clock = viewer.clock;
+  clock.startTime = startJD.clone();
+  clock.stopTime  = stopJD.clone();
+  clock.currentTime = Cesium.JulianDate.clone(clock.startTime);
+  clock.clockRange = Cesium.ClockRange.CLAMPED; // stop at end
+  clock.shouldAnimate = true;
+  clock.multiplier = ONE_DAY_S / 240; // ~ slow (1 day every 240s of real-time); UI overrides below
+
+  viewer.timeline.zoomTo(clock.startTime, clock.stopTime);
+
+  // ---- Add GeoJSON to the scene ----
+  // We’ll style after load, and attach parsed start times to each entity.
+  const ds = await Cesium.GeoJsonDataSource.load(geojson, {
+    clampToGround: false, // set true to drape lines/polys on terrain (requires terrain provider)
+  });
+  viewer.dataSources.add(ds);
+  viewer.zoomTo(ds);
+
+  const entities = ds.entities.values;
+
+  // Helpers to read properties safely
+  function getProp(entity, key) {
+    const bag = entity.properties;
+    if (!bag) return undefined;
+    const prop = bag[key];
+    if (!prop) return undefined;
+    return (typeof prop.getValue === "function")
+      ? prop.getValue(clock.currentTime)
+      : prop;
+  }
+
+  // Style + annotate entities
+  for (const e of entities) {
+    // Parse timestamps; persist after start (ignore end)
+    const sIso = getProp(e, "start") || START_ISO;
+    e._startJulian = Cesium.JulianDate.fromDate(new Date(sIso));
+
+    // Basic styling
+    if (e.polygon) {
+      var sensor = e.properties.platform.getValue()
+      e.polygon.outline = true;
+      e.polygon.outlineWidth = 1.5;
+      if (sensor.includes('landsat')){
+        // Polygons white (slight transparency) + white outline
+        e.polygon.material = Cesium.Color.GREEN.withAlpha(0.8);
+        e.polygon.outlineColor = Cesium.Color.GREEN;
+      } else if (sensor.includes('sentinel-1')){
+        e.polygon.material = Cesium.Color.YELLOW.withAlpha(0.8);
+        e.polygon.outlineColor = Cesium.Color.YELLOW;
+      } else {
+        e.polygon.material = Cesium.Color.WHITE.withAlpha(0.8);
+        e.polygon.outlineColor = Cesium.Color.WHITE;
+      }
+    }
+    if (e.polyline) {
+      e.polyline.material = new Cesium.ColorMaterialProperty(
+        Cesium.Color.fromBytes(255,255,255,220) // soft white
+      );
+      e.polyline.width = 2.0;
+    }
+    if (e.point) {
+      e.point.color = Cesium.Color.fromBytes(255,255,255,230);
+      e.point.pixelSize = 10; // tweak
+      e.point.outlineColor = Cesium.Color.fromBytes(20,150,255,255); // subtle brand rim
+      e.point.outlineWidth = 2;
+    }
+    // Tooltip name
+    const name = getProp(e, "name");
+    if (name) e.name = name;
+  }
+
+  // ---- Visibility rule on each tick: show once start has passed (never hide) ----
+  viewer.clock.onTick.addEventListener(() => {
+    const now = clock.currentTime;
+    for (const e of entities) {
+      const visible = Cesium.JulianDate.greaterThanOrEquals(now, e._startJulian);
+      e.show = visible; // becomes true at start and stays true
+    }
+  });
+
+  // ---- HUD controls (play/pause + speed) ----
+  const playBtn = document.getElementById("playBtn");
+  const speedSel = document.getElementById("speedSel");
+
+  function updateSpeed() {
+    const denom = Number(speedSel.value);  // larger denom = slower
+    clock.multiplier = ONE_DAY_S / denom;  // simulated seconds per real second
+  }
+  updateSpeed();
+
+  playBtn.onclick = () => {
+    clock.shouldAnimate = !clock.shouldAnimate;
+    playBtn.textContent = clock.shouldAnimate ? "Pause" : "Play";
+  };
+  speedSel.onchange = updateSpeed;
+
+  // ---- Optional: nicer camera start pose ----
+  viewer.scene.camera.flyTo({
+    destination: Cesium.Cartesian3.fromDegrees(135, -25, 2.4e7), // lon, lat, height (m)
+    duration: 1.5
+  });
+
+})();
+</script>
+</body>
+</html>

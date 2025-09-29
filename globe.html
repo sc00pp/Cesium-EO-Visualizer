@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <title>deck.gl Globe – No NPM</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+        html,
+        body,
+        #deck-canvas {
+            margin: 0;
+            height: 100%;
+            width: 100%;
+            background: #000;
+        }
+
+        .hud {
+            position: absolute;
+            left: 16px;
+            right: 16px;
+            bottom: 16px;
+            display: grid;
+            grid-template-columns: auto 1fr auto auto;
+            gap: 12px;
+            align-items: center;
+            color: #e8f6ff;
+            font-family: system-ui, -apple-system, Segoe UI, Roboto, Inter, sans-serif;
+        }
+
+        .btn {
+            background: #0b2233;
+            border: 1px solid #1d3b52;
+            color: #fff;
+            padding: 8px 12px;
+            border-radius: 10px;
+            cursor: pointer;
+        }
+
+        input[type="range"] {
+            width: 100%;
+        }
+
+        .label {
+            font-variant-numeric: tabular-nums;
+        }
+    </style>
+</head>
+
+<body>
+
+    <!-- deck.gl UMD bundle from CDN (no build tools needed) -->
+    <script src="https://unpkg.com/deck.gl@latest/dist.min.js"></script>
+
+    <canvas id="deck-canvas"></canvas>
+
+    <div class="hud">
+        <button id="play" class="btn">Pause</button>
+        <input id="slider" type="range" />
+        <div class="label" id="dateLabel">—</div>
+        <div class="label" id="fpsLabel"></div>
+    </div>
+
+    <script>
+        (async function () {
+            // ====== CONFIG ======
+            const START_ISO = "2025-09-26T00:00:00Z";   // zero-point for your timeline
+            const ONE_DAY = 24 * 60 * 60 * 100;
+            const START_EPOCH = Date.parse(START_ISO);
+
+            // Replace INLINE_GEOJSON with a fetch to an external file
+            const DATA_URL = "data.geojson"; // put your file in the same folder as globe.html
+
+            // ====== LOAD DATA ======
+            let data = await fetch(DATA_URL).then(r => r.json());
+
+            // preprocess timestamps for fast filtering
+            for (const f of data.features) {
+                const p = f.properties || {};
+                p.__start = p.start ? Date.parse(p.start) : START_EPOCH;
+                p.__end = p.end ? Date.parse(p.end) : Number.POSITIVE_INFINITY;
+            }
+
+            // timeline bounds
+            let minT = Infinity, maxT = 0;
+            for (const f of data.features) {
+                minT = Math.min(minT, f.properties.__start);
+                maxT = Math.max(maxT, f.properties.__end);
+            }
+            if (!isFinite(maxT)) maxT = minT + 30 * ONE_DAY; // fallback if everything is open-ended
+
+            maxT = 1759046912000
+            console.log(minT,maxT)
+            
+            // ====== STATE ======
+            let currentTime = START_EPOCH;
+            let playing = true;
+
+            // ====== UI ======
+            const playBtn = document.getElementById("play");
+            const slider = document.getElementById("slider");
+            const dateLabel = document.getElementById("dateLabel");
+            const fpsLabel = document.getElementById("fpsLabel");
+
+            slider.min = String(minT);
+            slider.max = String(maxT);
+            slider.step = String(ONE_DAY);
+            slider.value = String(currentTime);
+
+            playBtn.onclick = () => {
+                playing = !playing;
+                playBtn.textContent = playing ? "Pause" : "Play";
+            };
+            slider.oninput = (e) => {
+                currentTime = parseInt(e.target.value, 10);
+                updateHUD();
+                redraw();
+            };
+
+            function updateHUD() {
+                const d = new Date(currentTime);
+                dateLabel.textContent = isFinite(currentTime) ? d.toISOString().slice(0, 10) : "—";
+            }
+            updateHUD();
+
+            // ====== COLOR UTILS ======
+            function colorFor(f) {
+                const c = f.properties?.category;
+                if (c === "A") return [0, 210, 255, 220];      // cyan
+                if (c === "B") return [255, 120, 0, 220];      // orange
+                return [140, 200, 120, 220];                   // green
+            }
+
+            // ====== LAYERS ======
+            const filterExt = [new deck.DataFilterExtension({ filterSize: 1 })];
+            const filterRange = [0.5, 1.5];
+
+            function makeLayers() {
+                const earth = new deck.BitmapLayer({
+                    id: "earth",
+                    image: "earth.jpg", // put an equirectangular map in the same folder
+                    bounds: [-180, -85, 180, 85],
+                    coordinateSystem: deck.COORDINATE_SYSTEM.LNGLAT
+                });
+
+                const geo = new deck.GeoJsonLayer({
+                    id: "geo",
+                    data,
+                    pickable: true,
+                    stroked: true,
+                    filled: true,
+                    lineWidthUnits: "pixels",
+                    lineWidthMinPixels: 1.5,
+                    getFillColor: f => [253, 204, 13, 200],   // white fill with slight transparency
+                    getLineColor: f => [253, 204, 13, 255],   // white outline
+                    getLineWidth: 2,
+                    parameters: { depthTest: true },
+                    extensions: filterExt,
+                    getFilterValue: f => (currentTime >= f.properties.__start ? 1 : 0),
+                    filterRange,
+                    updateTriggers: {
+                        getFilterValue: currentTime // force re-eval when currentTime changes
+                    }
+                });
+
+                return [earth, geo];
+            }
+
+            // ====== DECK INSTANCE ======
+            const deckgl = new deck.Deck({
+  canvas: "deck-canvas",
+  views: [new deck._GlobeView({id: 'globe', controller: true})],
+  initialViewState: { latitude: 20, longitude: 100, pitch: 30, bearing: 0, zoom: 0 },
+  layers: makeLayers(),
+});
+
+            // ====== ANIMATION LOOP ======
+            let last = performance.now(), fpsAcc = 0, fpsCnt = 0;
+            function redraw() {
+                deckgl.setProps({ layers: makeLayers() });
+            }
+
+            function step(now) {
+                const dt = now - last; last = now;
+
+                if (playing) {
+                    // Advance roughly 1 day every 40ms (speed factor); tune as you like:
+                    currentTime = Math.min(currentTime + (dt * ONE_DAY) / 640, maxT);
+                    if (currentTime >= maxT) playing = false;
+                    slider.value = String(currentTime);
+                    updateHUD();
+                    redraw();
+                }
+
+                // crude FPS readout
+                fpsAcc += 1000 / (dt || 16.6); fpsCnt++;
+                if (fpsCnt >= 20) { fpsLabel.textContent = Math.round(fpsAcc / fpsCnt) + " fps"; fpsAcc = 0; fpsCnt = 0; }
+
+                requestAnimationFrame(step);
+            }
+            requestAnimationFrame(step);
+
+            // Optional slow spin: uncomment to auto-rotate camera
+            // setInterval(() => {
+            //   const vs = deckgl.viewState || deckgl.props.initialViewState;
+            //   deckgl.setProps({ initialViewState: {...vs, bearing: (vs.bearing || 0) + 0.05 }});
+            // }, 16);
+
+        })();
+    </script>
+</body>
+
+</html>
